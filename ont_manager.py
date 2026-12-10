@@ -19,6 +19,8 @@ TEWA-708G 光猫 · 超管密码获取 + IPv6 放行规则管理（GUI）
   ③ Telnet 开关：一键开关 Telnet（网络层 iptables 拦截新连接；可选定时自动恢复防锁死）
   ④ IPv6 路由修复：光猫下发的委派前缀若落成 on-link，一键补回指向二级路由的下一跳
      （修复因前缀变更导致的全屋 IPv6 双向不通；运行时改动，重启/换前缀后重跑）
+  ⑤ IPv6 路由健康检测：一次判断"路由是否正常"——委派路由有无下一跳、放行规则前缀
+     是否与当前前缀一致、本机 IPv6 出站、规则端口有没有服务在监听，并给出可执行建议。
 
 依赖：仅 Python 3 标准库（tkinter）。无需第三方包。
 用法：python ont_manager.py        （或双击 run.bat）
@@ -26,6 +28,10 @@ TEWA-708G 光猫 · 超管密码获取 + IPv6 放行规则管理（GUI）
 声明：仅用于自有设备的网络调试。请在法律允许的范围内使用，后果自负。
       放行规则为运行时规则，光猫重启后失效。
 """
+import ipaddress
+import json
+import os
+import queue
 import re
 import socket
 import time
@@ -34,6 +40,12 @@ import subprocess
 import urllib.request
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog, scrolledtext
+
+APP_VERSION = "1.1.0"
+CONFIG_PATH = os.path.join(os.path.expanduser("~"), ".tewa_ont_manager.json")
+GLOBAL_V6_NET = ipaddress.ip_network("2000::/3")
+# DHCPv6 客户端/服务端端口：固件自带的系统规则，永远不会有用户服务监听，不参与“端口监听”检查
+SYSTEM_PORTS = {546, 547}
 
 # ---------------------------------------------------------------------------
 # SU 密码算法（由设备 MAC 派生 root 密码，社区逆向）
@@ -75,20 +87,29 @@ class OntTelnet:
         self.password = password
         self.sock = None
 
-    def _read(self, wait_ms):
-        time.sleep(wait_ms / 1000.0)
+    def _read(self, max_ms, quiet_ms=None):
+        """读到「静默 quiet_ms」或「总计 max_ms」即返回（自适应，比固定 sleep 快很多）。"""
+        if quiet_ms is None:
+            quiet_ms = min(1000, max(350, int(max_ms) // 3))
+        deadline = time.time() + max_ms / 1000.0
         data = b""
-        self.sock.settimeout(0.4)
-        while True:
+        last = time.time()
+        self.sock.settimeout(0.15)
+        while time.time() < deadline:
             try:
                 chunk = self.sock.recv(65536)
             except socket.timeout:
-                break
+                if data and (time.time() - last) * 1000.0 >= quiet_ms:
+                    break
+                continue
             except OSError:
                 break
             if not chunk:
                 break
             data += chunk
+            last = time.time()
+            if len(data) > 262144:
+                break
         return data.decode("latin-1", "replace")
 
     def _write(self, line):
@@ -96,15 +117,15 @@ class OntTelnet:
 
     def connect(self):
         self.sock = socket.create_connection((self.host, self.port), timeout=10)
-        self._read(1000)
+        self._read(1200)
         self._write(self.user)
-        self._read(800)
+        self._read(900)
         self._write(self.password)
-        self._read(1000)
+        self._read(1200)
 
-    def cmd(self, command, wait_ms=900):
+    def cmd(self, command, wait_ms=900, quiet_ms=None):
         self._write(command)
-        return self._read(wait_ms)
+        return self._read(wait_ms, quiet_ms)
 
     def read_mac(self):
         out = self.cmd("cat /sys/class/net/eth0/address", 900)
@@ -118,6 +139,8 @@ class OntTelnet:
             self._read(700)
             self._write(su)
             out = self._read(1200)
+            if "#" not in out:
+                out += self._read(900)   # 慢设备兜底：再补读一轮
             if "#" in out:
                 return su
         return None
@@ -171,8 +194,15 @@ def parse_ip6tables(text):
     return rules
 
 
-def local_ipv6_prefix():
-    """返回本机 RA 下发的 /64 前缀，如 2001:db8:1:2::/64；取不到返回 ''。"""
+_LOCAL64_CACHE = {"t": 0.0, "v": ""}
+
+
+def local_ipv6_prefix(max_age=60):
+    """返回本机 RA 下发的 /64 前缀，如 2001:db8:1:2::/64；取不到返回 ''。
+    结果缓存 max_age 秒，避免每次点按钮都起一次 PowerShell（约 1 秒）。"""
+    now = time.time()
+    if _LOCAL64_CACHE["v"] and now - _LOCAL64_CACHE["t"] < max_age:
+        return _LOCAL64_CACHE["v"]
     try:
         out = subprocess.run(
             ["powershell", "-NoProfile", "-Command",
@@ -180,11 +210,18 @@ def local_ipv6_prefix():
              "Where-Object {$_.PrefixOrigin -eq 'RouterAdvertisement' -and "
              "$_.IPAddress -notlike 'fe80*' -and $_.PrefixLength -eq 64} | "
              "Select-Object -First 1 -ExpandProperty IPAddress)"],
-            capture_output=True, text=True, timeout=15)
+            capture_output=True, text=True, timeout=15,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         ip = out.stdout.strip().splitlines()
         ip = ip[0].strip() if ip else ""
         if ip and ":" in ip:
-            return ":".join(ip.split(":")[:4]) + "::/64"
+            try:
+                net = ipaddress.ip_network(ip + "/64", strict=False)
+                val = net.compressed
+            except ValueError:
+                val = ":".join(ip.split(":")[:4]) + "::/64"
+            _LOCAL64_CACHE.update(t=now, v=val)
+            return val
     except Exception:
         pass
     return ""
@@ -220,14 +257,35 @@ def find_delegated_prefix(routes):
 
 
 def parse_ip6_neigh(text):
+    """解析 `ip -6 neigh` 输出。注意：命令已带 dev 时，输出行会省略 dev 字段。"""
     out = []
+    pat_dev = re.compile(r"^([0-9A-Fa-f:]+)\s+dev\s+(\S+)\s+lladdr\s+([0-9a-fA-F:]+)\s*(.*)$")
+    pat_nodev = re.compile(r"^([0-9A-Fa-f:]+)\s+lladdr\s+([0-9a-fA-F:]+)\s*(.*)$")
     for line in text.replace("\r", "").splitlines():
-        m = re.match(r"^([0-9A-Fa-f:]+)\s+dev\s+(\S+)\s+lladdr\s+([0-9a-fA-F:]+)\s*(.*)$",
-                     line.strip())
+        line = line.strip()
+        m = pat_dev.match(line)
         if m:
             out.append({"addr": m.group(1), "dev": m.group(2),
                         "mac": m.group(3), "flags": m.group(4)})
+            continue
+        m = pat_nodev.match(line)
+        if m:
+            out.append({"addr": m.group(1), "dev": "br0",
+                        "mac": m.group(2), "flags": m.group(3)})
     return out
+
+
+def neigh_reachable(neighs, addr):
+    """邻居表里该地址是否“链路可达”。返回 True/False/None(无记录)。
+
+    有 lladdr 且状态属于 REACHABLE/DELAY/PROBE/STALE，说明二层地址已知、链路在；
+    这比 ping 可靠——有些固件对“全局地址下一跳”的 ping 回程会失败。
+    """
+    for n in neighs:
+        if n["addr"].lower() == addr.lower():
+            return any(s in n["flags"].upper()
+                       for s in ("REACHABLE", "DELAY", "PROBE", "STALE"))
+    return None
 
 
 def _eui64_linklocal(mac):
@@ -299,38 +357,185 @@ def find_router_next_hop(neighs, prefix, routes=None):
 
 
 # ---------------------------------------------------------------------------
+# 健康检测的判定工具
+# ---------------------------------------------------------------------------
+def normalize_net(cidr):
+    """把任意写法的 IPv6 网段规范成 compressed 形式；非法返回 ''。"""
+    try:
+        return ipaddress.ip_network(cidr, strict=False).compressed
+    except ValueError:
+        return ""
+
+
+def classify_delegated_routes(routes):
+    """挑出 br0 上的全局 IPv6 路由（/64 及更粗），标注是否缺下一跳（on-link）。
+
+    返回 [{prefix, via, onlink}]，同一前缀去重（优先保留带 via 的那条）。
+    """
+    seen = {}
+    for r in routes:
+        if r["dev"] != "br0":
+            continue
+        try:
+            net = ipaddress.ip_network(r["dest"], strict=False)
+        except ValueError:
+            continue
+        if net.version != 6 or net.prefixlen > 64:
+            continue
+        if net.network_address not in GLOBAL_V6_NET:
+            continue
+        item = {"prefix": net.compressed, "via": r["via"], "onlink": not r["via"]}
+        old = seen.get(item["prefix"])
+        if old is None or (item["via"] and not old["via"]):
+            seen[item["prefix"]] = item
+    return list(seen.values())
+
+
+def ont_ping6(c, addr, tries=1, wait_ms=6000, quiet_ms=3000):
+    """在光猫上 ping6 指定地址。返回 True / False / None（命令不可用或读不全）。"""
+    outs = []
+    for cmd in ("ping6 -c %d -W 2 %s 2>&1" % (tries, addr),
+                "ping -6 -c %d -W 2 %s 2>&1" % (tries, addr)):
+        # ping 输出慢：给足总时长，且静默窗口放宽，避免提前返回读不到结果行
+        out = c.cmd(cmd, wait_ms, quiet_ms)
+        low = out.lower()
+        if "not found" in low or "unknown option" in low or "applet not found" in low:
+            continue
+        outs.append(low)
+        break
+    if not outs:
+        return None
+    low = outs[0]
+    if "packet loss" not in low and "transmitted" not in low:
+        return None            # 没读到结果行，别误判成“不可达”
+    if "0% packet loss" in low or "1 packets received" in low or "1 received" in low:
+        return True
+    return False
+
+
+def local_port_listening(port, timeout=0.4):
+    """本机是否有服务在监听该端口（先试 IPv6 回环，再试 IPv4）。"""
+    try:
+        port = int(port)
+    except (TypeError, ValueError):
+        return None
+    for host in ("::1", "127.0.0.1"):
+        try:
+            s = socket.create_connection((host, port), timeout=timeout)
+            s.close()
+            return True
+        except Exception:
+            continue
+    return False
+
+
+def probe_ports(ports):
+    """并发探测多个端口是否在监听（逐个探测时，未监听端口会各等满超时）。"""
+    if not ports:
+        return {}
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=min(8, len(ports))) as ex:
+        return dict(zip(ports, ex.map(local_port_listening, ports)))
+
+
+def allow_ports_from_rules(rules):
+    """从 ACCEPT 规则里收集被放行的端口列表（去重、升序；排除 DHCPv6 系统端口）。"""
+    ports = []
+    for r in rules:
+        if r["target"] != "ACCEPT":
+            continue
+        if not r["dport"] or not r["dport"].isdigit():
+            continue
+        p = int(r["dport"])
+        if p in SYSTEM_PORTS:
+            continue
+        if p not in ports:
+            ports.append(p)
+    return sorted(ports)
+
+
+def rule_prefixes(rules):
+    """ACCEPT 规则里出现的目的 /64 前缀集合（规范形式）。"""
+    out = set()
+    for r in rules:
+        if r["target"] != "ACCEPT" or not r["dest"] or not r["dest"].endswith("/64"):
+            continue
+        n = normalize_net(r["dest"])
+        if n:
+            out.add(n)
+    return out
+
+
+def load_config():
+    try:
+        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_config(data):
+    try:
+        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        return True
+    except Exception:
+        return False
+
+
+# ---------------------------------------------------------------------------
 # GUI
 # ---------------------------------------------------------------------------
 class App:
     def __init__(self, root):
         self.root = root
-        self.root.title("TEWA-708G 光猫 · 超管密码 / 放行规则管理")
-        self.root.geometry("860x660")
-        self.root.minsize(760, 560)
+        self.root.title("TEWA-708G 光猫 · 超管密码 / 放行规则管理  v" + APP_VERSION)
+        self.root.geometry("880x690")
+        self.root.minsize(800, 620)
+
+        cfg = load_config()
+        self.cfg = cfg
 
         self.su_found = tk.StringVar(value="")
-        self.mac_var = tk.StringVar(value="")
-        self.ip_var = tk.StringVar(value="192.168.1.1")
-        self.port_var = tk.StringVar(value="23")
-        self.user_var = tk.StringVar(value="telnetadmin")
-        self.pw_var = tk.StringVar(value="telnetadmin")
+        self.mac_var = tk.StringVar(value=cfg.get("mac", ""))
+        self.ip_var = tk.StringVar(value=cfg.get("ip", "192.168.1.1"))
+        self.port_var = tk.StringVar(value=cfg.get("port", "23"))
+        self.user_var = tk.StringVar(value=cfg.get("user", "telnetadmin"))
+        self.pw_var = tk.StringVar(value=cfg.get("password", "telnetadmin"))
         self.status_var = tk.StringVar(value="未连接")
-        self.rule_show_all = tk.BooleanVar(value=False)
+        self.rule_show_all = tk.BooleanVar(value=bool(cfg.get("show_all", False)))
         self.scope_mode = tk.StringVar(value="all")
         self.scope_var = tk.StringVar(value="")
         self.rule_map = {}   # treeview iid -> 规则原始行
 
         # Telnet 开关状态
         self.tel_state = tk.StringVar(value="未知（点『刷新状态』）")
-        self.auto_recover = tk.StringVar(value="300")
-        self.tel_client = None          # 常驻 root 会话，供“开启”撤销封禁
-        self.tel_lock = threading.Lock()
+        self.auto_recover = tk.StringVar(value=str(cfg.get("auto_recover", 300)))
 
-        # IPv6 路由修复
+        # 常驻 root 会话：三类操作共用，复用可省掉每次重连 + SU 试错（约 3~5 秒）
+        self._root_client = None
+        self._root_lock = threading.RLock()
+
+        # IPv6 路由修复 / 健康检测
         self.nexthop_var = tk.StringVar(value="")
+        self.route_state = tk.StringVar(value="未检测")
+        self.route_state_lbl = None
+        self.auto_check = tk.BooleanVar(value=bool(cfg.get("auto_check", False)))
+        self.auto_minutes = tk.StringVar(value=str(cfg.get("auto_minutes", 10)))
+        self.last_health = None
+        self._checking = False
+        self.btn_check = None
+
+        # 后台线程 → 主线程的结果队列（Tk 非线程安全，绝不能让工作线程直接碰控件）
+        self._results = queue.Queue()
+        self._tls = threading.local()   # 保存“本线程的参数快照”，避免后台读 Tk 变量
 
         self._build_top()
         self._build_notebook()
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.root.after(3500, self._auto_tick)
+        self.root.after(80, self._pump)
 
     # 《Telnet 关闭》用的封禁规则（只拦新连接，不断开当前会话）
     TEL_RULE = "-p tcp --dport 23 -m conntrack --ctstate NEW -j DROP"
@@ -361,6 +566,7 @@ class App:
     def _build_notebook(self):
         nb = ttk.Notebook(self.root)
         nb.pack(fill="both", expand=True, padx=10, pady=8)
+        self.nb = nb
         self.tab_su = ttk.Frame(nb)
         self.tab_rules = ttk.Frame(nb)
         self.tab_telnet = ttk.Frame(nb)
@@ -431,7 +637,7 @@ class App:
         self.cmb_proto.current(2); self.cmb_proto.pack(side="left", padx=4)
         ttk.Label(r1, text="端口(可逗号多填):").pack(side="left", padx=(10, 0))
         self.ent_port = ttk.Entry(r1, width=22); self.ent_port.pack(side="left", padx=4)
-        self.ent_port.insert(0, "10000,10001")
+        self.ent_port.insert(0, self.cfg.get("ports", "10000,10001"))
 
         r2 = ttk.Frame(add); r2.pack(fill="x", padx=8, pady=(0, 8))
         ttk.Radiobutton(r2, text="所有地址", variable=self.scope_mode, value="all",
@@ -484,34 +690,16 @@ class App:
 
     def _port23_open(self):
         try:
-            s = socket.create_connection((self.ip_var.get().strip(), 23), timeout=3)
+            s = socket.create_connection((self._p("ip", "192.168.1.1"), 23), timeout=3)
             s.close()
             return True
         except Exception:
             return False
 
     def _ensure_tel_root(self):
-        """返回常驻 root 会话（须在 tel_lock 内调用）。"""
-        if self.tel_client and self.tel_client.sock:
-            try:
-                if "__alive__" in self.tel_client.cmd("echo __alive__", 600):
-                    return self.tel_client
-            except Exception:
-                pass
-            try:
-                self.tel_client.close()
-            except Exception:
-                pass
-            self.tel_client = None
-        c = self._new_client()
-        c.connect()
-        mac = self.mac_var.get().strip() or c.read_mac()
-        used = c.login_root(generate_su(mac))
-        if not used:
-            c.close()
-            raise RuntimeError("SU 提权失败（MAC=%s）" % (mac or "空"))
-        self.tel_client = c
-        return c
+        """返回常驻 root 会话（内部加锁，供 Telnet 开关复用）。"""
+        with self._root_lock:
+            return self._get_root_locked()
 
     def on_tel_status(self):
         self.tel_state.set("检测中…")
@@ -527,13 +715,13 @@ class App:
         self.log_tel.delete("1.0", "end")
         def work():
             msgs = []
-            ok = enable_telnet_http(self.ip_var.get().strip())
+            ok = enable_telnet_http(self._p("ip", "192.168.1.1"))
             msgs.append("[开] entelnet.cgi -> " + ("SUCCESS" if ok else "无响应（可能已开/端口不同）"))
             try:
-                with self.tel_lock:
-                    c = self._ensure_tel_root()
+                def fn(c):
                     c.cmd(self._tel_rule_del(), 700)
-                    msgs.append("[开] 已尝试移除 23 端口封禁规则")
+                self._root_session(fn)
+                msgs.append("[开] 已尝试移除 23 端口封禁规则")
             except Exception as e:
                 msgs.append("[开] 未能撤销封禁(无 root 会话时正常): %s" % e)
             return msgs
@@ -549,18 +737,20 @@ class App:
         self.log_tel.delete("1.0", "end")
         def work():
             msgs = []
-            with self.tel_lock:
-                c = self._ensure_tel_root()
+            def fn(c):
                 c.cmd(self._tel_rule_add(), 800)
-                msgs.append("[关] 已拦截新的 TCP:23 连接（iptables DROP NEW）")
                 try:
-                    n = int(self.auto_recover.get())
+                    n = int(self._p("recover", "0"))
                 except Exception:
                     n = 0
                 if n > 0:
                     c.cmd("setsid sh -c 'sleep %d; iptables -D INPUT %s' </dev/null "
                           ">/dev/null 2>&1 &" % (n, self.TEL_RULE), 600)
-                    msgs.append("[关] 已设置 %d 秒后自动恢复（防锁死）" % n)
+                return n
+            n = self._root_session(fn)[0]
+            msgs.append("[关] 已拦截新的 TCP:23 连接（iptables DROP NEW）")
+            if n > 0:
+                msgs.append("[关] 已设置 %d 秒后自动恢复（防锁死）" % n)
             return msgs
         def done(res, err):
             if err:
@@ -571,33 +761,322 @@ class App:
             self.on_tel_status()
         self._run_async(work, done)
 
-    # -- Tab 4: IPv6 路由修复 ---------------------------------------------
+    # -- Tab 4: IPv6 路由修复 / 健康检测 -----------------------------------
     def _build_tab_route(self):
         t = self.tab_route
+
+        st = ttk.LabelFrame(t, text="健康状态（点『检测路由健康』刷新）")
+        st.pack(fill="x", padx=8, pady=(8, 4))
+        self.route_state_lbl = tk.Label(st, textvariable=self.route_state,
+                                        font=("Microsoft YaHei", 11, "bold"),
+                                        anchor="w", justify="left", wraplength=820)
+        self.route_state_lbl.pack(fill="x", padx=10, pady=8)
+
         tip = ("光猫下发给二级路由的委派前缀，有时会落成 on-link（没有下一跳），"
                "导致光猫把包直接往局域网里 NDP（实际主机在路由器后面），"
                "全屋 IPv6 出站/入站一起失效。\n"
-               "此按钮给光猫补一条指向二级路由的下一跳路由（运行时生效，光猫重启后需重跑）。")
-        ttk.Label(t, text=tip, wraplength=800, justify="left",
-                  foreground="#444").pack(anchor="w", padx=10, pady=8)
+               "『检测』会一次性核对：光猫路由 → 放行规则前缀 → 本机出站 → 端口监听，"
+               "并给出该点哪个按钮。修复为运行时改动，光猫重启/换前缀后需重跑。")
+        ttk.Label(t, text=tip, wraplength=850, justify="left",
+                  foreground="#444").pack(anchor="w", padx=10, pady=4)
 
         row = ttk.Frame(t); row.pack(fill="x", padx=8, pady=4)
-        ttk.Button(row, text="⚡ 一键修复 IPv6 路由", command=self.on_fix_route) \
-            .pack(side="left", ipadx=16, ipady=6)
-        ttk.Button(row, text="查看当前 IPv6 路由", command=self.on_show_routes) \
-            .pack(side="left", padx=10)
-        ttk.Label(row, text="下一跳(留空自动探测):").pack(side="left", padx=(20, 4))
-        ttk.Entry(row, textvariable=self.nexthop_var, width=34).pack(side="left")
+        self.btn_check = ttk.Button(row, text="🔍 检测路由健康", command=self.on_check_route)
+        self.btn_check.pack(side="left", ipadx=12, ipady=5)
+        ttk.Button(row, text="⚡ 一键修复", command=self.on_fix_route) \
+            .pack(side="left", padx=8, ipadx=12, ipady=5)
+        ttk.Button(row, text="查看当前路由", command=self.on_show_routes) \
+            .pack(side="left", padx=4)
+        ttk.Button(row, text="📌 重钉放行（前缀变了）", command=self.on_repin) \
+            .pack(side="left", padx=4)
 
-        ttk.Label(t, text="日志").pack(anchor="w", padx=10, pady=(8, 0))
-        self.log_route = scrolledtext.ScrolledText(t, height=15, font=("Consolas", 9))
+        row2 = ttk.Frame(t); row2.pack(fill="x", padx=8, pady=2)
+        ttk.Label(row2, text="下一跳(留空自动探测):").pack(side="left")
+        ttk.Entry(row2, textvariable=self.nexthop_var, width=36).pack(side="left", padx=4)
+        ttk.Checkbutton(row2, text="启动后自动检测", variable=self.auto_check) \
+            .pack(side="left", padx=(16, 2))
+        ttk.Label(row2, text="每").pack(side="left")
+        ttk.Spinbox(row2, from_=1, to=1440, width=4, textvariable=self.auto_minutes) \
+            .pack(side="left", padx=2)
+        ttk.Label(row2, text="分钟").pack(side="left")
+
+        ttk.Label(t, text="日志").pack(anchor="w", padx=10, pady=(6, 0))
+        self.log_route = scrolledtext.ScrolledText(t, height=12, font=("Consolas", 9))
         self.log_route.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+
+    def _set_route_state(self, text, level="unknown"):
+        self.route_state.set(text)
+        colors = {"ok": "#0a7", "warn": "#b8860b", "bad": "#c00", "unknown": "#666"}
+        try:
+            self.route_state_lbl.configure(foreground=colors.get(level, "#666"))
+        except Exception:
+            pass
+
+    # -- 健康检测 ----------------------------------------------------------
+    def _set_check_btn(self, enabled):
+        try:
+            if self.btn_check is not None:
+                self.btn_check.configure(state="normal" if enabled else "disabled")
+        except Exception:
+            pass
+
+    def on_check_route(self, silent=False):
+        if self._checking:
+            self.status_var.set("检测进行中…")
+            if not silent:
+                self._log(self.log_route,
+                          "[i] 上一次检测还在进行，请等它跑完（约 5~10 秒）")
+            return
+        self._checking = True
+        self._set_check_btn(False)
+        self.status_var.set("检测中…")
+        if not silent:
+            self.log_route.delete("1.0", "end")
+            self._log(self.log_route,
+                      "[…] 正在读光猫路由 / 规则，并探测本机出站与端口（约 5~10 秒）…")
+            self._set_route_state("检测中…（读光猫路由 / 规则 / 本机出站）", "unknown")
+
+        def work():
+            local64 = local_ipv6_prefix(0)
+
+            def fn(c):
+                routes = parse_ip6_routes(c.cmd("ip -6 route", 2200))
+                items = classify_delegated_routes(routes)
+                neighs = parse_ip6_neigh(c.cmd("ip -6 neigh show dev br0", 1800))
+                rules = parse_ip6tables(c.cmd("ip6tables -S INPUT", 1500) + "\n" +
+                                        c.cmd("ip6tables -S FORWARD", 1500))
+                probe = {}
+                for it in items:
+                    nh = it["via"]
+                    if not nh or nh in probe:
+                        continue
+                    link = neigh_reachable(neighs, nh)
+                    probe[nh] = link if link is not None else \
+                        ont_ping6(c, nh, wait_ms=3500, quiet_ms=2000)
+                return {"routes": routes, "items": items, "neighs": neighs,
+                        "rules": rules, "probe": probe}
+
+            # 光猫读取与本机出站自检并行，省掉约 2.5 秒
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=2) as ex:
+                f_root = ex.submit(lambda: self._root_session(fn)[0])
+                f_out = ex.submit(self._ipv6_outbound_ok)
+                data = f_root.result()
+                data["outbound"] = f_out.result()
+            data["local64"] = local64
+            # 端口探测留在后台线程做：并发探测，避免未监听端口逐个等满超时
+            ports = allow_ports_from_rules(data["rules"])
+            data["port_state"] = probe_ports(ports)
+            return data
+
+        def done(data, err):
+            self._checking = False
+            self._set_check_btn(True)
+            self.status_var.set("检测完成")
+            if err:
+                self._set_route_state("❌ 检测失败：" + str(err), "bad")
+                if not silent:
+                    self._log(self.log_route, "[-] " + str(err))
+                return
+            self._render_health(data)
+
+        self._run_async(work, done)
+
+    def _render_health(self, d):
+        items = d["items"]
+        rules = d["rules"]
+        probe = d["probe"]
+        local64 = d["local64"]
+        outbound = d["outbound"]
+
+        onlink = [i for i in items if i["onlink"]]
+        proper = [i for i in items if not i["onlink"]]
+        dead_nh = [v for v, ok in probe.items() if ok is False]
+        rule_pfxs = rule_prefixes(rules)
+        ports = allow_ports_from_rules(rules)
+        port_state = d.get("port_state")
+        if port_state is None:
+            port_state = probe_ports(ports)
+        no_listen = [p for p, ok in port_state.items() if ok is False]
+
+        problems, warns = [], []
+        if onlink:
+            problems.append("委派前缀被落成 on-link（无下一跳），全屋 IPv6 双向不通")
+        if outbound is False:
+            problems.append("本机 IPv6 出站不通")
+        if not local64:
+            warns.append("本机未取到 RA 下发的 /64 前缀（可能没连上 IPv6）")
+        if proper and dead_nh:
+            warns.append("下一跳不可达：" + ", ".join(dead_nh))
+        if local64 and rule_pfxs and normalize_net(local64) not in rule_pfxs:
+            warns.append("放行规则钉在旧前缀 %s，当前是 %s（需重钉）" %
+                         (", ".join(sorted(rule_pfxs)), local64))
+        if local64 and not rule_pfxs:
+            warns.append("没有任何带 /64 的放行规则（外网可能进不来）")
+        if no_listen:
+            warns.append("端口无服务监听：" + ", ".join(str(p) for p in no_listen))
+        if not items:
+            warns.append("光猫 br0 上没发现委派前缀路由（可能未启用 IPv6 路由）")
+
+        if problems:
+            self._set_route_state("❌ 异常：" + "；".join(problems), "bad")
+        elif warns:
+            self._set_route_state("⚠️ 注意：" + "；".join(warns), "warn")
+        else:
+            head = proper[0]["prefix"] if proper else "-"
+            nh = proper[0]["via"] if proper else "-"
+            self._set_route_state("✅ 正常：%s → %s，出站通，放行前缀一致" % (head, nh), "ok")
+
+        log = self.log_route
+        log.insert("end", "==== IPv6 路由健康检测 %s ====\n" % time.strftime("%H:%M:%S"))
+
+        log.insert("end", "\n[1] 光猫 IPv6 路由（br0）\n")
+        if not items:
+            log.insert("end", "    (无)\n")
+        for it in items:
+            if it["onlink"]:
+                log.insert("end", "    ✘ %-28s dev br0   on-link（缺下一跳）\n" % it["prefix"])
+            else:
+                ok = probe.get(it["via"])
+                mark = "✔" if ok else ("✘" if ok is False else "?")
+                log.insert("end", "    %s %-28s via %s  (下一跳%s)\n" %
+                           (mark, it["prefix"], it["via"],
+                            "可达" if ok else ("不可达" if ok is False else "未探测")))
+
+        log.insert("end", "\n[2] 放行规则前缀\n")
+        if not rule_pfxs:
+            log.insert("end", "    ! 没有 /64 目的地址的 ACCEPT 规则\n")
+        else:
+            for p in sorted(rule_pfxs):
+                same = bool(local64) and normalize_net(p) == normalize_net(local64)
+                log.insert("end", "    %s %s%s\n" %
+                           ("✔" if same else "✘", p,
+                            "" if same else "  ← 与当前前缀不符"))
+        log.insert("end", "    当前本机前缀: %s\n" % (local64 or "(未取到)"))
+
+        log.insert("end", "\n[3] 本机 IPv6 出站: %s\n" %
+                   ("✔ 通" if outbound else ("✘ 不通" if outbound is False else "? 未测")))
+
+        log.insert("end", "\n[4] 放行端口 / 本机监听\n")
+        if not ports:
+            log.insert("end", "    (规则里没有具体端口)\n")
+        for p in ports:
+            ok = port_state.get(p)
+            log.insert("end", "    %s %-6s %s\n" %
+                       ("✔" if ok else "✘", str(p),
+                        "有服务监听" if ok else "无服务监听（外网会被拒）"))
+
+        log.insert("end", "\n[建议]\n")
+        sug = []
+        if onlink:
+            sug.append("点『⚡ 一键修复』补下一跳（运行时生效，光猫重启后重跑）")
+        if local64 and rule_pfxs and normalize_net(local64) not in rule_pfxs:
+            sug.append("点『📌 重钉放行』把规则前缀换成当前 /64")
+        if local64 and not rule_pfxs:
+            sug.append("点『📌 重钉放行』按当前前缀补一套规则（端口取 ② 页里的常用端口）")
+        if no_listen:
+            sug.append("先把对应服务跑起来（如 BitComet 的 23456）")
+        if dead_nh:
+            sug.append("确认二级路由在线；必要时在输入框手填其链路本地地址")
+        if outbound is False:
+            sug.append("本机 IPv6 出站异常：先修路由，再复测")
+        if not sug:
+            sug.append("无需处理")
+        for s in sug:
+            log.insert("end", "    · " + s + "\n")
+        log.insert("end", "\n")
+        log.see("end")
+
+    def _auto_tick(self):
+        try:
+            if self.auto_check.get() and not self._checking:
+                self.on_check_route(silent=True)
+        finally:
+            try:
+                n = max(1, int(self.auto_minutes.get()))
+            except Exception:
+                n = 10
+            self.root.after(n * 60000, self._auto_tick)
+
+    def on_repin(self):
+        self.log_route.delete("1.0", "end")
+
+        def work():
+            cur = local_ipv6_prefix(0)   # 强制刷新，不吃缓存
+            if not cur:
+                raise RuntimeError("未取到本机当前 /64 前缀，无法重钉")
+
+            ports = [p.strip() for p in
+                     re.split(r"[,\s]+", self._p("ports", "10000,10001"))
+                     if p.strip().isdigit()]
+
+            def fn(c):
+                out = c.cmd("ip6tables -S INPUT", 1500) + "\n" + \
+                    c.cmd("ip6tables -S FORWARD", 1500)
+                rules = parse_ip6tables(out)
+                todo, done, skip, created = [], [], [], []
+                for r in rules:
+                    if r["target"] != "ACCEPT" or not r["dest"] or not r["dport"]:
+                        continue
+                    if not r["dest"].endswith("/64"):
+                        continue
+                    if normalize_net(r["dest"]) == normalize_net(cur):
+                        skip.append(r["line"])
+                        continue
+                    todo.append(r)
+                if todo:
+                    # 有旧前缀规则：逐条换成当前前缀（删旧 + 插新，保持放行语义）
+                    for r in todo:
+                        spec = r["line"][3:]                 # 去掉 "-A "
+                        new_spec = spec.replace("-d " + r["dest"], "-d " + cur, 1)
+                        c.cmd("ip6tables -D " + spec, 700)
+                        c.cmd("ip6tables -I " + new_spec, 700)
+                        done.append((r["dest"], new_spec))
+                else:
+                    # 一条 /64 放行都没有（光猫重启后很常见）：按当前前缀 + 常用端口补一套
+                    have = set(allow_ports_from_rules(rules))
+                    for pt in ports:
+                        if int(pt) in have:
+                            continue
+                        for ch in ("INPUT", "FORWARD"):
+                            for pr in ("tcp", "udp"):
+                                spec = "%s -d %s -p %s --dport %s -j ACCEPT" % (
+                                    ch, cur, pr, pt)
+                                c.cmd("ip6tables -I " + spec, 700)
+                                created.append(spec)
+                return {"cur": cur, "done": done, "skip": skip, "created": created}
+
+            return self._root_session(fn)[0]
+
+        def done(res, err):
+            if err:
+                self._set_route_state("❌ 重钉失败：" + str(err), "bad")
+                self._log(self.log_route, "[-] " + str(err))
+                return
+            log = self.log_route
+            log.insert("end", "==== 重钉放行规则 → %s ====\n" % res["cur"])
+            if not res["done"] and not res["created"]:
+                log.insert("end", "[=] 现有规则已全部指向当前前缀，无需重钉\n")
+            for old, spec in res["done"]:
+                log.insert("end", "[+] %s → %s\n    %s\n" % (old, res["cur"], spec))
+            if res["created"]:
+                log.insert("end", "[+] 未发现 /64 放行规则，已按常用端口补 %d 条：\n" %
+                           len(res["created"]))
+                for spec in res["created"]:
+                    log.insert("end", "    ip6tables -I %s\n" % spec)
+            if res["done"] or res["created"]:
+                log.insert("end", "[i] 运行时规则，光猫重启后需重新执行本按钮\n")
+            log.see("end")
+            self.on_check_route(silent=True)
+
+        self._run_async(work, done)
 
     def _ipv6_outbound_ok(self):
         try:
             rc = subprocess.run(
                 ["ping", "-6", "-n", "1", "-w", "2500", "2001:4860:4860::8888"],
-                capture_output=True, timeout=8).returncode
+                capture_output=True, timeout=8,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).returncode
             return rc == 0
         except Exception:
             return None
@@ -605,11 +1084,11 @@ class App:
     def on_show_routes(self):
         self.log_route.delete("1.0", "end")
         def work():
-            return self._root_session(lambda c: c.cmd("ip -6 route", 2000))
+            return self._root_session(lambda c: c.cmd("ip -6 route", 2200))
         def done(res, err):
             if err:
                 self._log(self.log_route, "[-] " + str(err)); return
-            out, used = res
+            out = res[0]
             for l in out.replace("\r", "").splitlines():
                 if "/" in l:
                     self._log(self.log_route, l)
@@ -617,21 +1096,25 @@ class App:
 
     def on_fix_route(self):
         self.log_route.delete("1.0", "end")
+        self._set_route_state("修复中…", "unknown")
+
         def work():
             def fn(c):
-                routes = parse_ip6_routes(c.cmd("ip -6 route", 2000))
-                prefix = find_delegated_prefix(routes)
-                if not prefix:
-                    raise RuntimeError("未找到需要在 br0 上补下一跳的委派前缀（可能已正常）")
-                for r in routes:
-                    if r["dest"] == prefix and r["via"]:
-                        return {"prefix": prefix, "nexthop": r["via"], "changed": False}
-                neighs = parse_ip6_neigh(c.cmd("ip -6 neigh show dev br0", 2000))
-                nh = self.nexthop_var.get().strip() or \
+                routes = parse_ip6_routes(c.cmd("ip -6 route", 2200))
+                items = classify_delegated_routes(routes)
+                onlink = [i for i in items if i["onlink"]]
+                if not onlink:
+                    proper = [i for i in items if not i["onlink"]]
+                    return {"changed": False, "prefix": "",
+                            "nexthop": proper[0]["via"] if proper else "",
+                            "note": "未发现 on-link 的委派前缀"}
+                prefix = onlink[0]["prefix"]
+                neighs = parse_ip6_neigh(c.cmd("ip -6 neigh show dev br0", 1800))
+                nh = self._p("nexthop") or \
                     find_router_next_hop(neighs, prefix, routes)
                 if not nh:
                     raise RuntimeError("未探测到二级路由下一跳，请在上方输入框手动填写其 IPv6 地址")
-                # 先清掉该前缀的 on-link/重复路由，再加带下一跳的路由
+                # 先清掉该前缀的 on-link/重复路由，再补带下一跳的路由
                 for _ in range(6):
                     d = c.cmd("ip -6 route del %s" % prefix, 600).lower()
                     if ("rtnetlink" in d or "no such" in d
@@ -639,29 +1122,46 @@ class App:
                         break
                 cmd = "ip -6 route replace %s via %s dev br0" % (prefix, nh)
                 c.cmd(cmd, 1200)
-                after = c.cmd("ip -6 route", 2000)
-                return {"prefix": prefix, "nexthop": nh, "changed": True,
-                        "cmd": cmd, "after": after}
-            info, used = self._root_session(fn)
+                after = classify_delegated_routes(
+                    parse_ip6_routes(c.cmd("ip -6 route", 2200)))
+                fixed = [i for i in after if i["prefix"] == normalize_net(prefix) and i["via"]]
+                nh_ok = ont_ping6(c, nh) if fixed else None
+                return {"changed": True, "prefix": prefix, "nexthop": nh,
+                        "cmd": cmd, "fixed": bool(fixed), "nh_ok": nh_ok,
+                        "rest": [i["prefix"] for i in onlink[1:]]}
+
+            info = self._root_session(fn)[0]
             info["outbound"] = self._ipv6_outbound_ok()
             return info
+
         def done(res, err):
             if err:
+                self._set_route_state("❌ 修复失败：" + str(err), "bad")
                 self._log(self.log_route, "[-] " + str(err))
                 messagebox.showerror("修复失败", str(err)); return
             info = res
+            log = self.log_route
             if not info["changed"]:
-                self._log(self.log_route, "[=] %s 已指向 %s，无需修复" %
-                          (info["prefix"], info["nexthop"]))
+                log.insert("end", "[=] %s，无需修复\n" % info.get("note", ""))
             else:
-                self._log(self.log_route, "[+] " + info["cmd"])
-                for l in info["after"].replace("\r", "").splitlines():
-                    if "/" in l and not l.strip().startswith(("fe80", "ff00", "#")):
-                        self._log(self.log_route, "    " + l)
-                self._log(self.log_route, "[i] 修复完成；运行时改动，光猫重启/换前缀后需重跑。")
+                log.insert("end", "[+] " + info["cmd"] + "\n")
+                if info["fixed"]:
+                    log.insert("end", "[✔] 路由已指向 %s（下一跳%s）\n" %
+                               (info["nexthop"],
+                                "可达" if info["nh_ok"] else
+                                ("不可达" if info["nh_ok"] is False else "未探测")))
+                else:
+                    log.insert("end", "[!] 命令已执行但回读未见 via，请查看路由表\n")
+                log.insert("end", "[i] 运行时改动，光猫重启/换前缀后需重跑。\n")
+                if info.get("rest"):
+                    log.insert("end", "[!] 还有其它 on-link 前缀未处理: %s\n" %
+                               ", ".join(info["rest"]))
             ob = info.get("outbound")
-            self._log(self.log_route, "[自检] 本机 IPv6 出站: " +
-                      ("正常" if ob else "仍异常" if ob is False else "未测"))
+            log.insert("end", "[自检] 本机 IPv6 出站: %s\n" %
+                       ("正常" if ob else ("仍异常" if ob is False else "未测")))
+            log.see("end")
+            self.on_check_route(silent=True)
+
         self._run_async(work, done)
 
     def _scope_state(self):
@@ -674,42 +1174,142 @@ class App:
         widget.insert("end", msg.rstrip() + "\n")
         widget.see("end")
 
+    def _snapshot_params(self):
+        """在主线程读取所有 Tk 变量，供后台线程使用。"""
+        return {
+            "ip": self.ip_var.get().strip(),
+            "port": self.port_var.get().strip(),
+            "user": self.user_var.get().strip(),
+            "pw": self.pw_var.get().strip(),
+            "mac": self.mac_var.get().strip(),
+            "ports": self.ent_port.get().strip(),
+            "nexthop": self.nexthop_var.get().strip(),
+            "recover": self.auto_recover.get().strip(),
+        }
+
+    def _p(self, key, default=""):
+        """在后台线程取参数快照；没有快照（理论上不该发生）就返回默认值。"""
+        params = getattr(self._tls, "params", None)
+        if not params:
+            return default
+        return params.get(key, default)
+
     def _run_async(self, work, done):
+        """后台执行 work，结果放队列，由主线程的 _pump 回调 done（Tk 必须单线程访问）。"""
+        params = self._snapshot_params()
+
         def _t():
+            self._tls.params = params
             try:
                 res = work()
                 err = None
             except Exception as e:            # noqa
                 res, err = None, e
-            self.root.after(0, lambda: done(res, err))
+            self._results.put((done, res, err))
         threading.Thread(target=_t, daemon=True).start()
 
-    def _new_client(self):
-        return OntTelnet(self.ip_var.get().strip(), self.port_var.get().strip(),
-                         self.user_var.get().strip(), self.pw_var.get().strip())
+    def _pump(self):
+        """主线程定时消化后台结果。"""
+        while True:
+            try:
+                done, res, err = self._results.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                done(res, err)
+            except Exception:
+                pass
+        try:
+            self.root.after(60, self._pump)
+        except tk.TclError:
+            pass
 
-    def _root_session(self, fn):
-        """在后台线程内：连接 -> 算SU -> 提权 -> 执行 fn(client) -> 关闭。"""
+    def _on_close(self):
+        try:
+            save_config({
+                "ip": self.ip_var.get().strip(),
+                "port": self.port_var.get().strip(),
+                "user": self.user_var.get().strip(),
+                "password": self.pw_var.get().strip(),
+                "mac": self.mac_var.get().strip(),
+                "show_all": bool(self.rule_show_all.get()),
+                "auto_recover": self.auto_recover.get().strip(),
+                "auto_check": bool(self.auto_check.get()),
+                "auto_minutes": self.auto_minutes.get().strip(),
+                "ports": self.ent_port.get().strip(),
+            })
+        except Exception:
+            pass
+        self._close_root()
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
+
+    def _new_client(self):
+        return OntTelnet(self._p("ip", "192.168.1.1"), self._p("port", "23"),
+                         self._p("user", "telnetadmin"), self._p("pw", "telnetadmin"))
+
+    def _get_root_locked(self):
+        """（须持 _root_lock）返回可用的 root 会话；失效才重连并重新提权。"""
+        c = self._root_client
+        if c and c.sock:
+            try:
+                if "__alive__" in c.cmd("echo __alive__", 600):
+                    return c
+            except Exception:
+                pass
+            try:
+                c.close()
+            except Exception:
+                pass
+        self._root_client = None
         c = self._new_client()
         c.connect()
-        mac = self.mac_var.get().strip() or c.read_mac()
-        sus = generate_su(mac)
-        used = c.login_root(sus)
+        mac = self._p("mac") or c.read_mac()
+        if not mac:
+            c.close()
+            raise RuntimeError(
+                "连上了 23 端口但没读到设备信息。\n"
+                "光猫通常只允许 1 个 Telnet 会话——请先关掉其它 Telnet 客户端"
+                "或另一个工具窗口，再重试。")
+        used = c.login_root(generate_su(mac))
         if not used:
             c.close()
-            raise RuntimeError("SU 提权失败，请检查 MAC（%s）" % (mac or "空"))
-        try:
-            return fn(c), used
-        finally:
-            c.close()
+            raise RuntimeError("SU 提权失败，请检查 MAC（%s）" % mac)
+        self._root_client = c
+        return c
+
+    def _close_root(self):
+        with self._root_lock:
+            try:
+                if self._root_client:
+                    self._root_client.close()
+            except Exception:
+                pass
+            self._root_client = None
+
+    def _root_session(self, fn):
+        """复用常驻 root 会话执行 fn；会话失效/中途断开才重连提权。"""
+        with self._root_lock:
+            c = self._get_root_locked()
+            try:
+                return fn(c), "root"
+            except Exception:
+                try:
+                    c.close()
+                except Exception:
+                    pass
+                self._root_client = None
+                raise
 
     # -- 超管密码 ----------------------------------------------------------
     def on_read_mac(self):
         self.log_su.delete("1.0", "end")
         self.status_var.set("连接中…")
         def work():
-            c = self._new_client(); c.connect(); mac = c.read_mac(); c.close()
-            return mac
+            # 复用常驻会话；光猫只允许 1 个 Telnet 会话，绝不能再新建一条
+            return self._root_session(lambda c: c.read_mac())[0]
         def done(mac, err):
             if err:
                 self.status_var.set("失败"); messagebox.showerror("错误", str(err)); return
@@ -730,23 +1330,32 @@ class App:
             lines.append("[*] 目标 %s" % host)
             ok = enable_telnet_http(host)
             lines.append("[*] entelnet.cgi: " + ("SUCCESS，Telnet 已开启" if ok else "未确认(可能已开/端口不同)"))
-            c = self._new_client(); c.connect()
-            mac = self.mac_var.get().strip() or c.read_mac()
-            lines.append("[*] 设备 MAC = " + (mac or "(未取到)"))
-            sus = generate_su(mac)
-            lines.append("[*] SU 候选 = " + ", ".join(sus))
-            used = c.login_root(sus)
-            if not used:
+            # 光猫只允许 1 个 Telnet 会话：让常驻会话先让位，否则自己和自己抢
+            self._close_root()
+            c = self._new_client()
+            try:
+                c.connect()
+                mac = self._p("mac") or c.read_mac()
+                if not mac:
+                    raise RuntimeError(
+                        "连上了 23 端口但没读到设备信息。\n"
+                        "光猫通常只允许 1 个 Telnet 会话——请先关掉其它 Telnet 客户端"
+                        "或另一个工具窗口，再重试。")
+                lines.append("[*] 设备 MAC = " + mac)
+                sus = generate_su(mac)
+                lines.append("[*] SU 候选 = " + ", ".join(sus))
+                used = c.login_root(sus)
+                if not used:
+                    raise RuntimeError("SU 提权失败（MAC=%s）" % mac)
+                lines.append("[+] 提权成功，SU = " + used)
+                c.cmd("exit", 700)
+                out = c.cmd("telecomadmin get", 2600)
+                m = re.search(r"passwd\s*=\s*(\S+)", out)
+                if not m:
+                    raise RuntimeError("未从输出解析到 passwd=…：\n" + out)
+                return m.group(1), mac, used, lines
+            finally:
                 c.close()
-                raise RuntimeError("SU 提权失败（MAC=%s）" % mac)
-            lines.append("[+] 提权成功，SU = " + used)
-            c.cmd("exit", 700)
-            out = c.cmd("telecomadmin get", 2600)
-            c.close()
-            m = re.search(r"passwd\s*=\s*(\S+)", out)
-            if not m:
-                raise RuntimeError("未从输出解析到 passwd=…：\n" + out)
-            return m.group(1), mac, used, lines
         def done(res, err):
             if err:
                 self.pw_show.set("失败"); self.status_var.set("失败")
@@ -776,9 +1385,8 @@ class App:
         def done(res, err):
             if err:
                 self.status_var.set("失败"); messagebox.showerror("错误", str(err)); return
-            used = res[1]
-            self.status_var.set("已连接 root（SU=%s）" % used)
-            self._log(self.log_rules, "[+] root 就绪，SU = " + used)
+            self.status_var.set("已连接 root（会话复用中）")
+            self._log(self.log_rules, "[+] root 就绪（会话复用，后续操作免重连）")
             self.on_refresh()
         self._run_async(work, done)
 
@@ -793,9 +1401,9 @@ class App:
         def done(res, err):
             if err:
                 self.status_var.set("失败"); messagebox.showerror("错误", str(err)); return
-            rules, used = res
+            rules = res[0]
             self.last_rules = rules
-            self.status_var.set("已连接 root（SU=%s），共 %d 条 -A 规则" % (used, len(rules)))
+            self.status_var.set("已连接 root，共 %d 条 -A 规则" % len(rules))
             self.render_rules_last()
         self._run_async(work, done)
 
@@ -845,18 +1453,44 @@ class App:
         self.status_var.set("添加中…")
         def work():
             def fn(c):
-                outs = []
+                existing = parse_ip6tables(c.cmd("ip6tables -S INPUT", 1500) + "\n" +
+                                           c.cmd("ip6tables -S FORWARD", 1500))
+                keys = set()
+                for r in existing:
+                    if r["target"] == "ACCEPT":
+                        keys.add((r["chain"], r["proto"], r["dport"],
+                                  normalize_net(r["dest"])))
+                outs, skipped = [], []
                 for cmd in cmds:
+                    toks = cmd.split()
+                    ch, proto, dport, dest = toks[2], "", "", ""
+                    i = 4
+                    while i < len(toks):
+                        t = toks[i]
+                        if t == "-d" and i + 1 < len(toks):
+                            dest = toks[i + 1]; i += 2; continue
+                        if t == "-p" and i + 1 < len(toks):
+                            proto = toks[i + 1]; i += 2; continue
+                        if t == "--dport" and i + 1 < len(toks):
+                            dport = toks[i + 1]; i += 2; continue
+                        i += 1
+                    key = (ch, proto, dport, normalize_net(dest))
+                    if key in keys:
+                        skipped.append(cmd)
+                        continue
+                    keys.add(key)
                     outs.append(cmd + "\n" + c.cmd(cmd, 700))
-                return outs
+                return outs, skipped
             return self._root_session(fn)
         def done(res, err):
             if err:
                 self.status_var.set("失败"); messagebox.showerror("错误", str(err)); return
-            outs, used = res
+            outs, skipped = res[0]
             for o in outs:
                 self._log(self.log_rules, "[+] " + o.strip())
-            self.status_var.set("已添加 %d 条" % len(outs))
+            for s in skipped:
+                self._log(self.log_rules, "[=] 已存在，跳过: " + s)
+            self.status_var.set("新增 %d 条，跳过重复 %d 条" % (len(outs), len(skipped)))
             self.on_refresh()
         self._run_async(work, done)
 
@@ -880,7 +1514,7 @@ class App:
         def done(res, err):
             if err:
                 self.status_var.set("失败"); messagebox.showerror("错误", str(err)); return
-            outs, used = res
+            outs = res[0]
             for o in outs:
                 self._log(self.log_rules, "[-] " + o.strip())
             self.status_var.set("已删除 %d 条" % len(outs))

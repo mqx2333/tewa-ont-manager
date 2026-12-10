@@ -17,3 +17,8 @@ desktop.ini
 
 # Local artifacts
 *.log
+
+# PyInstaller
+build/
+dist/
+*.spec
